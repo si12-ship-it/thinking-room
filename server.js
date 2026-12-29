@@ -19,12 +19,86 @@ const MIME = {
   '.json': 'application/json; charset=utf-8', '.mp3': 'audio/mpeg', '.ogg': 'audio/ogg', '.wav': 'audio/wav', '.txt': 'text/plain; charset=utf-8'
 };
 
+/* ---------------- 입장 비밀번호 ---------------- */
+// 환경변수 GAME_PASSWORD로 바꿀 수 있고, 빈 값이면 잠금이 꺼진다
+const GAME_PASSWORD = process.env.GAME_PASSWORD ?? '1208';
+const ALERT_WEBHOOK_URL = process.env.ALERT_WEBHOOK_URL || '';
+// 서버만 아는 임의의 키로 서명해서, 쿠키를 직접 만들 수 없게 한다
+const AUTH_COOKIE = 'room_auth=' + crypto.createHmac('sha256', crypto.randomBytes(32)).update(GAME_PASSWORD).digest('hex');
+const isAuthorized = req => !GAME_PASSWORD || String(req.headers.cookie || '').split(';').some(p => p.trim() === AUTH_COOKIE);
+
+// 같은 접속자가 5번 틀리면 15분 잠금. IP를 바꿔 가며 시도하는 경우를 위해 전체 30번 상한도 둔다
+const MAX_TRIES = 5, TOTAL_MAX_TRIES = 30, LOCK_MS = 15 * 60 * 1000;
+const failures = new Map();
+function failureRecord(key) {
+  const now = Date.now();
+  for (const [k, v] of failures) if (v.resetAt <= now) failures.delete(k);
+  if (!failures.has(key)) failures.set(key, { count: 0, resetAt: now + LOCK_MS });
+  return failures.get(key);
+}
+function sendAlert(text) {
+  console.warn('[비밀번호 경고] ' + text);
+  if (!ALERT_WEBHOOK_URL || typeof fetch !== 'function') return;
+  fetch(ALERT_WEBHOOK_URL, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ content: text }), signal: AbortSignal.timeout(5000) })
+    .then(r => { if (!r.ok) console.error('알림 전송 실패: HTTP ' + r.status); })
+    .catch(e => console.error('알림 전송 실패: ' + e.message));
+}
+function sendLoginPage(res, status, message) {
+  res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+  res.end(`<!doctype html>
+<html lang="ko"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>생각의 방 · 비밀번호</title>
+<style>
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:grid;place-items:center;padding:20px;background:#17121f;font-family:serif;color:#eadfc6}
+form{width:100%;max-width:320px;padding:32px 24px;border:3px double #a98a4f;background:#241b30;text-align:center}
+h1{margin:0 0 8px;font-size:28px}
+input,button{width:100%;margin-top:12px;padding:14px;font:inherit;font-size:18px;border:1px solid #a98a4f}
+input{background:#17121f;color:inherit;text-align:center}
+button{background:#a98a4f;color:#17121f;font-weight:700;cursor:pointer}
+p{margin:0}
+.error{margin-top:12px;color:#ff9a9a}
+</style></head><body>
+<form method="post" action="/login">
+<h1>생각의 방</h1>
+<p>비밀번호를 입력해 주세요</p>
+<input type="password" name="password" inputmode="numeric" autocomplete="current-password" aria-label="비밀번호" required autofocus>
+<button type="submit">들어가기</button>
+${message ? `<p class="error" role="alert">${message}</p>` : ''}
+</form></body></html>`);
+}
+function handleLogin(req, res) {
+  let body = '';
+  req.on('data', d => { body += d; if (body.length > 1024) req.destroy(); });
+  req.on('end', () => {
+    // Render는 Cloudflare를 거치므로 cf-connecting-ip가 실제 접속 주소
+    const ip = String(req.headers['cf-connecting-ip'] || req.socket.remoteAddress || 'unknown');
+    const mine = failureRecord('ip:' + ip), total = failureRecord('total');
+    const isLocked = () => mine.count >= MAX_TRIES || total.count >= TOTAL_MAX_TRIES;
+    const locked = () => sendLoginPage(res, 429, '너무 많이 틀렸어요. 15분 뒤에 다시 시도해 주세요.');
+    if (isLocked()) return locked(); // 잠긴 동안에는 맞는 비밀번호도 받지 않는다
+    if (new URLSearchParams(body).get('password') !== GAME_PASSWORD) {
+      mine.count++; total.count++;
+      const when = new Date().toLocaleString('ko-KR', { timeZone: 'Asia/Seoul' });
+      if (mine.count === MAX_TRIES) { mine.resetAt = Date.now() + LOCK_MS; sendAlert(`🚨 생각의 방: 비밀번호를 ${MAX_TRIES}번 틀려서 15분간 잠겼어요. (${when}, IP ${ip})`); }
+      if (total.count === TOTAL_MAX_TRIES) { total.resetAt = Date.now() + LOCK_MS; sendAlert(`🚨 생각의 방: 전체 비밀번호 오류가 ${TOTAL_MAX_TRIES}번이라 15분간 모든 로그인을 막았어요. (${when})`); }
+      if (isLocked()) return locked();
+      return sendLoginPage(res, 401, `비밀번호가 틀렸어요. ${MAX_TRIES - mine.count}번 남았어요.`);
+    }
+    failures.delete('ip:' + ip);
+    const secure = req.headers['x-forwarded-proto'] === 'https' ? '; Secure' : '';
+    res.writeHead(303, { Location: '/', 'Set-Cookie': AUTH_COOKIE + '; Path=/; HttpOnly; SameSite=Lax' + secure, 'Cache-Control': 'no-store' });
+    res.end();
+  });
+}
+
 /* ---------------- 정적 파일 ---------------- */
 const server = http.createServer((req, res) => {
   let u;
   try { u = decodeURIComponent((req.url || '/').split('?')[0]); } catch (e) { res.writeHead(400); return res.end('Bad request'); }
   if (u === '/healthz') { res.writeHead(200, { 'Content-Type': 'text/plain' }); return res.end('ok'); }
-  if (u === '/') u = '/index.html';
+  if (u === '/login' && req.method === 'POST') return handleLogin(req, res);
+  if (!isAuthorized(req)) return sendLoginPage(res, 200);
+  if (u === '/' || u === '/login') u = '/index.html';
   // index.html 과 assets/ 아래 파일만 공개 (server.js, tools/ 등은 노출하지 않음)
   if (u !== '/index.html' && !u.startsWith('/assets/')) { res.writeHead(404); return res.end('Not found'); }
   const file = path.normalize(path.join(ROOT, u));
@@ -114,6 +188,7 @@ class Conn {
 server.on('upgrade', (req, socket) => {
   const key = req.headers['sec-websocket-key'];
   if (!key || String(req.headers.upgrade || '').toLowerCase() !== 'websocket') { socket.destroy(); return; }
+  if (!isAuthorized(req)) { socket.end('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n'); return; }
   const accept = crypto.createHash('sha1').update(key + GUID).digest('base64');
   socket.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: ' + accept + '\r\n\r\n');
   const c = new Conn(socket);
